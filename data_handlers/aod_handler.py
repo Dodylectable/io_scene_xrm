@@ -65,6 +65,24 @@ runtime scratch)."""
 AOD_BONE_MOVED_TOLERANCE = 1e-3
 """A rest-pose bone head this far (game units) from its reference bind counts as moved and gets its bind rewritten on export."""
 
+AOD_CORNER_NORMAL_TOLERANCE = 0.01
+"""Corners of one vertex whose normals are this close (and whose UVs match) export as one vertex: about one step of the byte the file
+stores a normal component in (1/127), so merging them changes nothing visible. Blender keeps imported normals in a slightly lossy form
+and an untouched vertex's corners come back a little apart; rounding them instead split the corners that straddled a rounding step
+(LARA_FACE 5968 -> 5999 vertices), and a block whose vertex count changes no longer fits the shipped .TMTs (the cutscene ones included)."""
+
+AOD_CORNER_UV_TOLERANCE = 1e-5
+"""Corners of one vertex whose UVs are this close count as the same UV (a seam's two sides are much further apart)."""
+
+AOD_DEGENERATE_AREA = 1e-8
+"""A triangle this small has no direction, so Blender can't hold a normal on its corners and returns an arbitrary one."""
+
+AOD_UNRELIABLE_NORMAL_LENGTH = 0.9
+"""Blender's corner normals are unit length except where it couldn't hold the imported one (thin slivers as well as zero-area
+triangles), where it returns a shorter, arbitrary vector (0.08 - 0.78 in the shipped blocks). Such a corner, or one on a zero-area
+triangle, takes the normal of its vertex's other corners (same UV) instead of splitting the vertex: LARA_GLASSES, LARA_SHARD and
+LARA_FLAK_CLOTH_S have some."""
+
 MSH_VERTEX_DTYPE = np.dtype([("position", "<f4", 3), ("uv_1", "<f4", 2), ("uv_2", "<f4", 2), ("normal", "u1", 3), ("tangent", "u1", 3),
                              ("bitangent", "u1", 3), ("color", "u1", 3)])
 
@@ -1188,10 +1206,13 @@ def aod_loop_frames(obj: bpy.types.Object, report: ExportReport) -> tuple[list, 
     return normals, tangents, binormals
 
 def collect_aod_object_corners(obj: bpy.types.Object, name_to_index: dict, skinned: bool, report: ExportReport):
-    """Flatten an object into game-ready vertices, one per LOOP (corner) de-duplicated by full attribute signature. Returns (out_vertices, triangles, per-triangle material slot).
+    """Flatten an object into game-ready vertices, one per LOOP (corner), corners that agree merged. Returns (out_vertices, triangles, per-triangle material slot).
 
     Corner-based emission is mandatory, not a preference: normals, UVs and tangents live on loops so a hard edge or a UV seam genuinely needs distinct output vertices.
-    Dedup by signature then collapses the corners that really are identical.
+    Corners of the same vertex (and bones) then merge when their normals and UVs agree within AOD_CORNER_NORMAL_TOLERANCE / AOD_CORNER_UV_TOLERANCE,
+    and the vertices are written in the mesh's own vertex order (the corners of one vertex next to each other). The importer makes one
+    Blender vertex per file vertex, so an untouched block comes back with the same vertices in the same order, which is what lets the
+    shipped .TMTs (they address the block's vertices by index) keep working on a re-exported character.
 
     Triangle winding is REVERSED here (Blender -> game) which is the mirror of what process_aod_face_data does on the way in. A mirrored
     object (negative scale) already turns its triangles over, so its own winding is kept."""
@@ -1211,7 +1232,7 @@ def collect_aod_object_corners(obj: bpy.types.Object, name_to_index: dict, skinn
     cache = {}
     warned_multiweight = False
 
-    def emit_loop(loop_index, vertex_index):
+    def emit_loop(loop_index, vertex_index, unreliable):
         nonlocal warned_multiweight
 
         position = to_reference @ mesh.vertices[vertex_index].co
@@ -1238,16 +1259,19 @@ def collect_aod_object_corners(obj: bpy.types.Object, name_to_index: dict, skinn
                 total = weight_1 + weight_2
                 weight = (weight_1 / total) if total > 0 else 1.0
 
-            signature = ("s", vertex_index, bones, pack_aod_weight(weight), round(normal.x, 4), round(normal.y, 4), round(normal.z, 4), round(uv[0], 5), round(uv[1], 5))
+            key = (vertex_index, bones, pack_aod_weight(weight))
         else:
             bones = (vertex_influences[0][0] if vertex_influences else 0,)
-            signature = ("r", vertex_index, round(normal.x, 4), round(normal.y, 4), round(normal.z, 4), round(uv[0], 5), round(uv[1], 5))
+            key = (vertex_index,)
 
-        cached = cache.get(signature)
-        if cached is not None: return cached
+        # Compared with a tolerance, not rounded: two nearly equal normals can round to different values.
+        candidates = cache.setdefault(key, [])
+        for cached_normal, cached_uv, cached_index in candidates:
+            if ((unreliable or (cached_normal - normal).length <= AOD_CORNER_NORMAL_TOLERANCE) and abs(cached_uv[0] - uv[0]) <= AOD_CORNER_UV_TOLERANCE
+                    and abs(cached_uv[1] - uv[1]) <= AOD_CORNER_UV_TOLERANCE): return cached_index
 
         out_index = len(out_vertices)
-        cache[signature] = out_index
+        candidates.append((normal, uv, out_index))
         out_vertices.append({
             "position": tuple(position), "bones": bones, "weight": weight,
             "normal": (normal.x, normal.y, normal.z),
@@ -1258,12 +1282,22 @@ def collect_aod_object_corners(obj: bpy.types.Object, name_to_index: dict, skinn
         })
         return out_index
 
-    for triangle in mesh.loop_triangles:
-        loops, verts = triangle.loops, triangle.vertices
-        a = emit_loop(loops[0], verts[0])
-        b = emit_loop(loops[1], verts[1])
-        c = emit_loop(loops[2], verts[2])
+    # Corners with a real normal first, so the ones Blender couldn't hold a normal on find their vertex's real normal to join.
+    corners = [[None] * 3 for _ in mesh.loop_triangles]
+    for unreliable_pass in (False, True):
+        for i, triangle in enumerate(mesh.loop_triangles):
+            for k, (loop, vertex) in enumerate(zip(triangle.loops, triangle.vertices)):
+                unreliable = triangle.area <= AOD_DEGENERATE_AREA or normals[loop].length < AOD_UNRELIABLE_NORMAL_LENGTH
+                if unreliable == unreliable_pass: corners[i][k] = emit_loop(loop, vertex, unreliable)
 
+    # The mesh's vertex order (stable: a vertex's corners keep the order they were made in).
+    order = sorted(range(len(out_vertices)), key=lambda index: out_vertices[index]["source_vertex"])
+    new_index = [0] * len(order)
+    for position, index in enumerate(order): new_index[index] = position
+    out_vertices = [out_vertices[index] for index in order]
+
+    for triangle, (a, b, c) in zip(mesh.loop_triangles, corners):
+        a, b, c = new_index[a], new_index[b], new_index[c]
         triangles.append((a, b, c) if mirrored else (a, c, b)) # Reverse winding: Blender -> Game
         triangle_material.append(triangle.material_index)
 
